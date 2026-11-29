@@ -1505,26 +1505,93 @@ EXPORT_SYMBOL_GPL(task_may_not_preempt);
 
 extern bool chihiro_is_gaming_active(void);
 
+static inline bool chihiro_is_rt_audio_task(struct task_struct *p)
+{
+	struct task_struct *leader;
+
+	if (!p)
+		return false;
+
+	if (!strncmp(p->comm, "FastMixer", 9) ||
+	    !strncmp(p->comm, "FastCapture", 11) ||
+	    !strncmp(p->comm, "AudioOut_", 9) ||
+	    !strncmp(p->comm, "AudioTrack", 10) ||
+	    !strncmp(p->comm, "AAudio", 6) ||
+	    !strncmp(p->comm, "CRI", 3) ||
+	    !strncmp(p->comm, "Cri", 3) ||
+	    !strncmp(p->comm, "FMOD", 4) ||
+	    !strncmp(p->comm, "AK::", 4) ||
+	    !strncmp(p->comm, "Oboe", 4) ||
+	    !strncmp(p->comm, "OpenSL", 6) ||
+	    !strncmp(p->comm, "writer", 6) ||
+	    !strncmp(p->comm, "effect", 6) ||
+	    !strncmp(p->comm, "audioserver", 11) ||
+	    !strncmp(p->comm, "audio.service", 13) ||
+	    !strncmp(p->comm, "mix0:", 5) ||
+	    !strncmp(p->comm, "mix1:", 5))
+		return true;
+
+	leader = p->group_leader;
+	if (leader && (!strncmp(leader->comm, "audioserver", 11) ||
+		       !strncmp(leader->comm, "audio.service", 13)))
+		return true;
+
+	return false;
+}
+
 static inline int chihiro_rt_deflect_big(struct task_struct *p, int cpu)
 {
 	int c, best = -1;
 	int best_prio = -1;
+	unsigned int best_nr = UINT_MAX;
+	bool is_audio;
+	int prev_cpu;
 
-	if (!chihiro_is_gaming_active() || cpu < 6 || nr_cpu_ids < 8 ||
-	    p->nr_cpus_allowed <= 1 || cpu_rq(cpu)->nr_running == 0)
+	if (nr_cpu_ids < 8 || p->nr_cpus_allowed <= 1)
 		return cpu;
 
-	/* Keep RT audio/compositor tasks on Little cores (1..5, fallback 0) */
-	for (c = 1; c < 6; c++) {
-		int prio;
+	is_audio = chihiro_is_rt_audio_task(p);
 
-		if (!cpu_online(c) || !cpu_active(c) ||
-		    !cpumask_test_cpu(c, p->cpus_ptr))
+	/*
+	 * Deflect RT tasks when:
+	 * 1. Gaming is active and target is a Big core (CPU 6 or 7) — ALWAYS
+	 *    deflect even if Big core is momentarily idle during a GPU fence
+	 *    wait so RT audio/HWC never preempts UnityMain/UnityGfxDeviceW.
+	 * 2. Target is IRQ-heavy CPU 0 (avoid audio underruns & HWC jitter).
+	 */
+	if (cpu >= 6) {
+		if (!chihiro_is_gaming_active())
+			return cpu;
+	} else if (cpu != 0) {
+		return cpu;
+	}
+
+	prev_cpu = task_cpu(p);
+
+	/*
+	 * Split RT lanes across Little cores (1..5) so Audio and Display/HWC
+	 * never pile up on CPU 1:
+	 * - Audio RT threads prefer CPU 5 -> 4 -> 3 -> 2 -> 1
+	 * - Display / HWC / other RT threads prefer CPU 2 -> 3 -> 4 -> 5 -> 1
+	 */
+	for (c = 1; c < 6; c++) {
+		int candidate = is_audio ? (6 - c) : ((c % 5) + 1);
+		int prio;
+		unsigned int nr;
+
+		if (!cpu_online(candidate) || !cpu_active(candidate) ||
+		    !cpumask_test_cpu(candidate, p->cpus_ptr))
 			continue;
-		prio = cpu_rq(c)->rt.highest_prio.curr;
-		if (prio > best_prio) {
+
+		prio = cpu_rq(candidate)->rt.highest_prio.curr;
+		nr = cpu_rq(candidate)->nr_running;
+
+		if (prio > best_prio ||
+		    (prio == best_prio && nr < best_nr) ||
+		    (prio == best_prio && nr == best_nr && candidate == prev_cpu)) {
 			best_prio = prio;
-			best = c;
+			best_nr = nr;
+			best = candidate;
 		}
 	}
 	if (best >= 0)
