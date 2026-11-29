@@ -1139,7 +1139,9 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
  * - the system default clamp value, defined by the sysadmin
  */
 extern int chihiro_primary_big_cpu(struct task_struct *p);
+extern bool chihiro_is_gaming_active(void);
 extern bool chihiro_thermal_boost_allowed(void);
+extern bool chihiro_is_critical_ux_pipeline(struct task_struct *p);
 
 static inline struct uclamp_se
 uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
@@ -1161,6 +1163,26 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 		}
 		if (clamp_id == UCLAMP_MIN) {
 			unsigned int val = max_t(unsigned int, uc_req.value, 800U);
+
+			uclamp_se_set(&uc_eff, val, false);
+			return uc_eff;
+		}
+	}
+
+	/*
+	 * Exempt critical display compositor (SurfaceFlinger, RenderEngine, HWC)
+	 * and low-latency audio pipeline (audioserver, audio.service, FastMixer,
+	 * game audio DSP) from system-background UCLAMP_MAX (60%) throttling,
+	 * and provide a responsive UCLAMP_MIN floor during active gaming.
+	 */
+	if (chihiro_is_critical_ux_pipeline(p)) {
+		if (clamp_id == UCLAMP_MAX) {
+			uclamp_se_set(&uc_eff, SCHED_CAPACITY_SCALE, false);
+			return uc_eff;
+		}
+		if (clamp_id == UCLAMP_MIN && chihiro_is_gaming_active() &&
+		    chihiro_thermal_boost_allowed()) {
+			unsigned int val = max_t(unsigned int, uc_req.value, 350U);
 
 			uclamp_se_set(&uc_eff, val, false);
 			return uc_eff;
@@ -2302,6 +2324,13 @@ static int migrate_swap_stop(void *data)
 	if (!cpumask_test_cpu(arg->src_cpu, arg->dst_task->cpus_ptr))
 		goto unlock;
 
+	/* Never let migrate_swap demote UnityMain/UnityGfxDeviceW off Big cores */
+	if ((chihiro_primary_big_cpu(arg->src_task) == arg->src_cpu &&
+	     arg->dst_cpu < 6) ||
+	    (chihiro_primary_big_cpu(arg->dst_task) == arg->dst_cpu &&
+	     arg->src_cpu < 6))
+		goto unlock;
+
 	__migrate_swap_task(arg->src_task, arg->dst_cpu);
 	__migrate_swap_task(arg->dst_task, arg->src_cpu);
 
@@ -2345,6 +2374,12 @@ int migrate_swap(struct task_struct *cur, struct task_struct *p,
 		goto out;
 
 	if (!cpumask_test_cpu(arg.src_cpu, arg.dst_task->cpus_ptr))
+		goto out;
+
+	if ((chihiro_primary_big_cpu(arg.src_task) == arg.src_cpu &&
+	     arg.dst_cpu < 6) ||
+	    (chihiro_primary_big_cpu(arg.dst_task) == arg.dst_cpu &&
+	     arg.src_cpu < 6))
 		goto out;
 
 	trace_sched_swap_numa(cur, arg.src_cpu, p, arg.dst_cpu);

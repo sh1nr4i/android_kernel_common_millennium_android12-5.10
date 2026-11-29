@@ -7157,6 +7157,8 @@ unlock:
 static unsigned long chihiro_last_heavy_game_jiffies;
 static unsigned long chihiro_last_render_b_jiffies;
 static pid_t chihiro_game_tgid;
+static pid_t chihiro_render_a_tid;
+static pid_t chihiro_render_b_tid;
 
 bool chihiro_is_gaming_active(void)
 {
@@ -7176,26 +7178,74 @@ pid_t chihiro_get_game_tgid(void)
  * Role A -> CPU 7 (main game simulation/logic thread)
  * Role B -> CPU 6 (GPU submission / render thread)
  * Returns 7 for Role A, 6 for Role B, or 0 for non-primary tasks.
- * Note: Never match standalone Android HWUI "RenderThread" (used by SystemUI,
- * Launcher3, Settings, etc.) — only match "RenderThread" if it belongs to an
- * already-active game TGID (e.g. Unreal Engine alongside GameThread).
+ * Note: Some Unity titles (e.g. Honkai: Star Rail) spawn 8+ lightweight helper
+ * threads that inherit "UnityMain" as their comm name. Once the real heavy
+ * UnityMain / UnityGfxDeviceW TID is latched (util >= 200), all other same-TGID
+ * helper threads with util < 200 are excluded from CPU 6 & CPU 7.
  */
 int chihiro_primary_big_cpu(struct task_struct *p)
 {
+	bool gaming = chihiro_is_gaming_active();
+	pid_t game_tgid = READ_ONCE(chihiro_game_tgid);
+
 	if (!strncmp(p->comm, "UnityMain", 9) ||
-	    !strncmp(p->comm, "GameThread", 10))
+	    !strncmp(p->comm, "GameThread", 10)) {
+		pid_t a_tid = READ_ONCE(chihiro_render_a_tid);
+
+		if (gaming && p->tgid == game_tgid && a_tid &&
+		    p->pid != a_tid && task_util_est(p) < 200)
+			return 0;
 		return 7;
+	}
 
 	if (!strncmp(p->comm, "UnityGfxDevice", 14) ||
-	    !strncmp(p->comm, "RHIThread", 9))
+	    !strncmp(p->comm, "RHIThread", 9)) {
+		pid_t b_tid = READ_ONCE(chihiro_render_b_tid);
+
+		if (gaming && p->tgid == game_tgid && b_tid &&
+		    p->pid != b_tid && task_util_est(p) < 200)
+			return 0;
 		return 6;
+	}
 
 	if (!strncmp(p->comm, "RenderThread", 12) &&
-	    chihiro_is_gaming_active() &&
-	    p->tgid == READ_ONCE(chihiro_game_tgid))
+	    gaming && p->tgid == game_tgid) {
+		pid_t b_tid = READ_ONCE(chihiro_render_b_tid);
+
+		if (b_tid && p->pid != b_tid && task_util_est(p) < 200)
+			return 0;
 		return 6;
+	}
 
 	return 0;
+}
+
+bool chihiro_is_critical_ux_pipeline(struct task_struct *p)
+{
+	struct task_struct *leader;
+
+	if (!p)
+		return false;
+
+	if (!strncmp(p->comm, "surfaceflinger", 14) ||
+	    !strncmp(p->comm, "RenderEngine", 12) ||
+	    !strncmp(p->comm, "composer@", 9) ||
+	    !strncmp(p->comm, "audioserver", 11) ||
+	    !strncmp(p->comm, "audio.service", 13) ||
+	    !strncmp(p->comm, "FastMixer", 9) ||
+	    !strncmp(p->comm, "AudioOut_", 9) ||
+	    !strncmp(p->comm, "AudioTrack", 10) ||
+	    !strncmp(p->comm, "AAudio", 6))
+		return true;
+
+	leader = p->group_leader;
+	if (leader && (!strncmp(leader->comm, "surfaceflinger", 14) ||
+		       !strncmp(leader->comm, "composer@", 9) ||
+		       !strncmp(leader->comm, "audioserver", 11) ||
+		       !strncmp(leader->comm, "audio.service", 13)))
+		return true;
+
+	return false;
 }
 
 static inline bool chihiro_is_primary_render_thread(struct task_struct *p)
@@ -7257,10 +7307,19 @@ static inline int chihiro_spread_big_cpu(struct task_struct *p, int target_cpu)
 
 		/* Only engage full gaming boost when the game thread is actively rendering */
 		if (task_util_est(p) >= 100) {
+			if (READ_ONCE(chihiro_game_tgid) != p->tgid) {
+				WRITE_ONCE(chihiro_render_a_tid, 0);
+				WRITE_ONCE(chihiro_render_b_tid, 0);
+			}
 			WRITE_ONCE(chihiro_last_heavy_game_jiffies, jiffies);
 			WRITE_ONCE(chihiro_game_tgid, p->tgid);
-			if (primary_cpu == 6)
+			if (primary_cpu == 7 && task_util_est(p) >= 200)
+				WRITE_ONCE(chihiro_render_a_tid, p->pid);
+			if (primary_cpu == 6) {
 				WRITE_ONCE(chihiro_last_render_b_jiffies, jiffies);
+				if (task_util_est(p) >= 200)
+					WRITE_ONCE(chihiro_render_b_tid, p->pid);
+			}
 		}
 
 		/*
@@ -11476,10 +11535,19 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
 	 * execute continuously (100% CPU-bound movement without sleeping).
 	 */
 	if (primary_cpu && task_util_est(curr) >= 100) {
+		if (READ_ONCE(chihiro_game_tgid) != curr->tgid) {
+			WRITE_ONCE(chihiro_render_a_tid, 0);
+			WRITE_ONCE(chihiro_render_b_tid, 0);
+		}
 		WRITE_ONCE(chihiro_last_heavy_game_jiffies, jiffies);
 		WRITE_ONCE(chihiro_game_tgid, curr->tgid);
-		if (primary_cpu == 6)
+		if (primary_cpu == 7 && task_util_est(curr) >= 200)
+			WRITE_ONCE(chihiro_render_a_tid, curr->pid);
+		if (primary_cpu == 6) {
 			WRITE_ONCE(chihiro_last_render_b_jiffies, jiffies);
+			if (task_util_est(curr) >= 200)
+				WRITE_ONCE(chihiro_render_b_tid, curr->pid);
+		}
 	}
 
 	for_each_sched_entity(se) {
