@@ -643,6 +643,24 @@ static inline void erofs_fixup_camera_page(struct page *page)
 		kunmap_atomic(kaddr);
 	}
 
+	/* Fix 5: libmtkcam_3rdparty.mtk.so (i_size == 229136, page index 43, offset 0xc60)
+	 * Stock vendor limits 108MP 4-cell sensor remosaic to ISO < 145 (daylight only),
+	 * causing indoor Ultra HD shots to disable remosaic and merely upscale 4000x3000.
+	 * Raise the default threshold from 145/200 to 20000 so true 108MP remosaic triggers indoors.
+	 */
+	if (inode->i_size == 229136 && page->index == 43) {
+		kaddr = kmap_atomic(page);
+		insn = (u32 *)(kaddr + 0xc60);
+		if (insn[0] == 0xb9400268 && insn[1] == 0x7100011f &&
+		    insn[2] == 0x52801908 && insn[3] == 0x52801229 &&
+		    insn[4] == 0x1a880128 && insn[5] == 0xb9001288) {
+			insn[2] = 0x5289c408; /* mov w8, #20000 */
+			insn[3] = 0x5289c409; /* mov w9, #20000 */
+			flush_dcache_page(page);
+			pr_info("chihiro_kernel: patched 3rdparty.mtk 4cell ISO threshold in EROFS pagecache!\n");
+		}
+		kunmap_atomic(kaddr);
+	}
 }
 
 #endif	/* __EROFS_INTERNAL_H */
