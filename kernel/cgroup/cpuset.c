@@ -430,6 +430,31 @@ static inline bool is_in_v2_mode(void)
  *
  * Call with callback_lock or cpuset_mutex held.
  */
+static inline bool chihiro_is_full_cpuset_task(struct task_struct *p)
+{
+	struct task_struct *leader;
+
+	if (!p)
+		return false;
+
+	if (!strncmp(p->comm, "surfaceflinger", 14) ||
+	    !strncmp(p->comm, "RenderEngine", 12) ||
+	    !strncmp(p->comm, "composer@", 9) ||
+	    !strncmp(p->comm, "audioserver", 11) ||
+	    !strncmp(p->comm, "audio.service", 13) ||
+	    !strncmp(p->comm, "FastMixer", 9))
+		return true;
+
+	leader = p->group_leader;
+	if (leader && (!strncmp(leader->comm, "surfaceflinger", 14) ||
+		       !strncmp(leader->comm, "composer@", 9) ||
+		       !strncmp(leader->comm, "audioserver", 11) ||
+		       !strncmp(leader->comm, "audio.service", 13)))
+		return true;
+
+	return false;
+}
+
 static void guarantee_online_cpus(struct task_struct *tsk,
 				  struct cpumask *pmask)
 {
@@ -438,6 +463,17 @@ static void guarantee_online_cpus(struct task_struct *tsk,
 
 	if (WARN_ON(!cpumask_and(pmask, possible_mask, cpu_active_mask)))
 		cpumask_copy(pmask, cpu_active_mask);
+
+	if (chihiro_is_full_cpuset_task(tsk) && nr_cpu_ids >= 8) {
+		struct cpumask little;
+
+		cpumask_copy(&little, pmask);
+		cpumask_clear_cpu(6, &little);
+		cpumask_clear_cpu(7, &little);
+		if (!cpumask_empty(&little))
+			cpumask_copy(pmask, &little);
+		return;
+	}
 
 	rcu_read_lock();
 	cs = task_cs(tsk);
@@ -1121,6 +1157,16 @@ static int update_cpus_allowed(struct cpuset *cs, struct task_struct *p,
 				const struct cpumask *new_mask)
 {
 	int ret = -EINVAL;
+
+	if (chihiro_is_full_cpuset_task(p) && nr_cpu_ids >= 8) {
+		struct cpumask little;
+
+		cpumask_copy(&little, top_cpuset.effective_cpus);
+		cpumask_clear_cpu(6, &little);
+		cpumask_clear_cpu(7, &little);
+		if (!cpumask_empty(&little))
+			return set_cpus_allowed_ptr(p, &little);
+	}
 
 	trace_android_rvh_update_cpus_allowed(p, cs->cpus_requested, new_mask, &ret);
 	if (!ret)
