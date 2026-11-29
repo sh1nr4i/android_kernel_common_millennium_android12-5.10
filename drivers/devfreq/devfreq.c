@@ -384,6 +384,9 @@ static int devfreq_set_target(struct devfreq *devfreq, unsigned long new_freq,
 
 /* Load monitoring helper functions for governors use */
 
+extern bool chihiro_is_gaming_active(void);
+extern bool chihiro_thermal_boost_allowed(void);
+
 /**
  * update_devfreq() - Reevaluate the device and configure frequency.
  * @devfreq:	the devfreq instance.
@@ -407,6 +410,20 @@ int update_devfreq(struct devfreq *devfreq)
 	if (err)
 		return err;
 	get_freq_range(devfreq, &min_freq, &max_freq);
+
+	/*
+	 * Keep Mali-G57 GPU frequency above 75% of max_freq during active
+	 * gaming when thermal headroom allows, preventing sudden clock drops
+	 * to 390 MHz across brief cutscene/camera transitions.
+	 */
+	if (chihiro_is_gaming_active() && chihiro_thermal_boost_allowed() &&
+	    devfreq->dev.parent && dev_name(devfreq->dev.parent) &&
+	    strstr(dev_name(devfreq->dev.parent), "mali")) {
+		unsigned long floor_freq = (max_freq * 3) / 4;
+
+		if (freq < floor_freq)
+			freq = floor_freq;
+	}
 
 	if (freq < min_freq) {
 		freq = min_freq;
