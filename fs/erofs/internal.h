@@ -624,6 +624,25 @@ static inline void erofs_fixup_camera_page(struct page *page)
 			break;
 		}
 	}
+	/* Fix 4: /system/bin/cameraserver (i_size == 4042296, page index 408, offset 0xa10)
+	 * On custom AOSP ROMs where persist.vendor.camera.privapp.list is unset,
+	 * CameraDeviceClient::initializeImpl sets mIsPrivilegedClient = false, causing
+	 * roundBufferDimensionNearest to shrink Transsion's 12000x9000 HD JPEG stream
+	 * down to 1920x1088 and clamping getJpegBufferSize to 18MB.
+	 * Patch cset w8, ne -> mov w8, #1 so mIsPrivilegedClient is true.
+	 */
+	if (inode->i_size == 4042296 && page->index == 408) {
+		kaddr = kmap_atomic(page);
+		insn = (u32 *)(kaddr + 0xa10);
+		if (insn[0] == 0xeb0802df && insn[1] == 0x1a9f07e8 &&
+		    insn[2] == 0x390c5268) {
+			insn[1] = 0x52800028; /* mov w8, #1 */
+			flush_dcache_page(page);
+			pr_info("chihiro_kernel: patched cameraserver mIsPrivilegedClient in EROFS pagecache!\n");
+		}
+		kunmap_atomic(kaddr);
+	}
+
 }
 
 #endif	/* __EROFS_INTERNAL_H */
